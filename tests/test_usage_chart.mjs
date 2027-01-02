@@ -3,7 +3,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  calendarPeriod,
   derivedMetrics,
+  lifetimeGranularity,
   drillTarget,
   fmtAxis,
   fmtCount,
@@ -14,6 +16,8 @@ import {
   intervalSequence,
   intervalTitle,
   niceTicks,
+  periodRangeLabel,
+  shiftCalendarPeriod,
   thinStride,
 } from "../endpoints/ui/static/usage_chart.js";
 
@@ -32,6 +36,72 @@ test("granularityForSpan follows the lifetime rules", () => {
   assert.equal(granularityForSpan(2 * 365 * DAY + DAY), "quarter");
   assert.equal(granularityForSpan(5 * 365 * DAY), "quarter");
   assert.equal(granularityForSpan(5 * 365 * DAY + DAY), "year");
+});
+
+test("lifetimeGranularity follows the adaptive lifetime rules", () => {
+  assert.equal(lifetimeGranularity(47.9 * HOUR), "hour");
+  assert.equal(lifetimeGranularity(48 * HOUR), "day");
+  assert.equal(lifetimeGranularity(89.9 * DAY), "day");
+  assert.equal(lifetimeGranularity(90 * DAY), "month");
+  assert.equal(lifetimeGranularity(3 * 365.25 * DAY - DAY), "month");
+  assert.equal(lifetimeGranularity(3 * 365.25 * DAY), "year");
+  assert.equal(lifetimeGranularity(10 * 365.25 * DAY), "year");
+});
+
+test("hour intervals split the DST double hour and skip the missing hour", () => {
+  const fallStart = new Date(2027, 9, 31, 0, 0).getTime() / 1000;
+  const fallEnd = new Date(2027, 10, 1, 0, 0).getTime() / 1000;
+  const fallHours = intervalSequence(fallStart, fallEnd, "hour");
+  const springStart = new Date(2027, 2, 28, 0, 0).getTime() / 1000;
+  const springEnd = new Date(2027, 2, 29, 0, 0).getTime() / 1000;
+  const springHours = intervalSequence(springStart, springEnd, "hour");
+  if (new Date(2027, 9, 31, 1).getTimezoneOffset() !== new Date(2027, 9, 31, 3).getTimezoneOffset()) {
+    // Fall-back day: 25 real hours, both 02:00 occurrences present
+    assert.equal(fallHours.length, 25);
+    const twoOclock = fallHours.filter((iv) => new Date(iv.start * 1000).getHours() === 2);
+    assert.equal(twoOclock.length, 2);
+    assert.notEqual(twoOclock[0].start, twoOclock[1].start);
+    assert.equal(twoOclock[1].start - twoOclock[0].start, 3600);
+    // Tooltips tell the two occurrences apart by UTC offset
+    assert.match(intervalTitle(twoOclock[0].start, "hour"), /02:00 UTC\+02:00/);
+    assert.match(intervalTitle(twoOclock[1].start, "hour"), /02:00 UTC\+01:00/);
+  } else {
+    assert.equal(fallHours.length, 24);
+  }
+  if (new Date(2027, 2, 28, 1).getTimezoneOffset() !== new Date(2027, 2, 28, 3).getTimezoneOffset()) {
+    // Spring-forward day: 23 real hours, no invented 02:00
+    assert.equal(springHours.length, 23);
+    assert.ok(!springHours.some((iv) => new Date(iv.start * 1000).getHours() === 2));
+  } else {
+    assert.equal(springHours.length, 24);
+  }
+});
+
+test("hour intervals drill down on the second 02:00 occurrence", () => {
+  const fallStart = new Date(2027, 9, 31, 0, 0).getTime() / 1000;
+  const fallEnd = new Date(2027, 10, 1, 0, 0).getTime() / 1000;
+  const fallHours = intervalSequence(fallStart, fallEnd, "hour");
+  if (new Date(2027, 9, 31, 1).getTimezoneOffset() === new Date(2027, 9, 31, 3).getTimezoneOffset()) {
+    assert.equal(fallHours.length, 24);
+    return;
+  }
+  const twoOclock = fallHours.filter((iv) => new Date(iv.start * 1000).getHours() === 2);
+  assert.equal(twoOclock.length, 2);
+  // Drill-down starting at the second occurrence must stay on it,
+  // not collapse back to the first occurrence
+  assert.deepEqual(
+    intervalSequence(twoOclock[1].start, twoOclock[1].end, "hour"),
+    [twoOclock[1]],
+  );
+  assert.deepEqual(
+    intervalSequence(twoOclock[0].start, twoOclock[0].end, "hour"),
+    [twoOclock[0]],
+  );
+  // A mid-hour start inside the second occurrence floors to its start
+  assert.deepEqual(
+    intervalSequence(twoOclock[1].start + 1800, twoOclock[1].end, "hour"),
+    [twoOclock[1]],
+  );
 });
 
 test("drillTarget steps down one level", () => {
@@ -156,6 +226,59 @@ test("intervalCosts prefers persistent busy_seconds", () => {
   // Historical points without busy_seconds fall back to the sum
   const legacy = intervalCosts({ prefill_seconds: 3600, gen_seconds: 0 }, settings);
   assert.ok(Math.abs(legacy.kwh - 0.4) < 1e-9);
+});
+
+test("calendarPeriod spans whole calendar periods", () => {
+  const sat = new Date(2027, 0, 2, 15, 30).getTime() / 1000;
+  const day = calendarPeriod("today", sat);
+  assert.equal(day.start, new Date(2027, 0, 2).getTime() / 1000);
+  assert.equal(day.end, new Date(2027, 0, 3).getTime() / 1000);
+  const tue = new Date(2026, 11, 29, 12).getTime() / 1000;
+  const week = calendarPeriod("week", tue);
+  assert.equal(week.start, new Date(2026, 11, 28).getTime() / 1000);
+  assert.equal(week.end, new Date(2027, 0, 4).getTime() / 1000);
+  const feb = calendarPeriod("month", new Date(2028, 1, 15, 9).getTime() / 1000);
+  assert.equal(feb.start, new Date(2028, 1, 1).getTime() / 1000);
+  assert.equal(feb.end, new Date(2028, 2, 1).getTime() / 1000);
+  const year = calendarPeriod("year", new Date(2027, 5, 30, 23).getTime() / 1000);
+  assert.equal(year.start, new Date(2027, 0, 1).getTime() / 1000);
+  assert.equal(year.end, new Date(2028, 0, 1).getTime() / 1000);
+  assert.equal(intervalSequence(year.start, year.end, "month").length, 12);
+  assert.equal(intervalSequence(week.start, week.end, "day").length, 7);
+});
+
+test("shiftCalendarPeriod moves by whole calendar periods", () => {
+  // Week: previous/next Monday, across the year boundary
+  const prevWeek = shiftCalendarPeriod("week", new Date(2027, 0, 2, 15).getTime() / 1000, -1);
+  assert.equal(prevWeek.start, new Date(2026, 11, 21).getTime() / 1000);
+  assert.equal(prevWeek.end, new Date(2026, 11, 28).getTime() / 1000);
+  const nextWeek = shiftCalendarPeriod("week", new Date(2027, 0, 2, 15).getTime() / 1000, 1);
+  assert.equal(nextWeek.start, new Date(2027, 0, 4).getTime() / 1000);
+  assert.equal(nextWeek.end, new Date(2027, 0, 11).getTime() / 1000);
+  // Month: leap February and December rollover
+  const feb = shiftCalendarPeriod("month", new Date(2028, 2, 15).getTime() / 1000, -1);
+  assert.equal(feb.start, new Date(2028, 1, 1).getTime() / 1000);
+  assert.equal(feb.end, new Date(2028, 2, 1).getTime() / 1000);
+  const jan = shiftCalendarPeriod("month", new Date(2027, 11, 15).getTime() / 1000, 1);
+  assert.equal(jan.start, new Date(2028, 0, 1).getTime() / 1000);
+  assert.equal(jan.end, new Date(2028, 1, 1).getTime() / 1000);
+  // Year and day
+  assert.equal(shiftCalendarPeriod("year", new Date(2027, 5, 30).getTime() / 1000, -1).start,
+    new Date(2026, 0, 1).getTime() / 1000);
+  assert.equal(shiftCalendarPeriod("today", new Date(2027, 0, 2, 15).getTime() / 1000, 1).start,
+    new Date(2027, 0, 3).getTime() / 1000);
+});
+
+test("periodRangeLabel formats calendar periods", () => {
+  const day = calendarPeriod("today", new Date(2027, 0, 2, 15).getTime() / 1000);
+  assert.match(periodRangeLabel("today", day.start, day.end), /02\.01\.2027/);
+  const week = calendarPeriod("week", new Date(2026, 11, 29, 12).getTime() / 1000);
+  assert.match(periodRangeLabel("week", week.start, week.end), /KW 53/);
+  assert.match(periodRangeLabel("week", week.start, week.end), /28\.12\.2026–03\.01\.2027/);
+  const month = calendarPeriod("month", new Date(2027, 0, 15).getTime() / 1000);
+  assert.match(periodRangeLabel("month", month.start, month.end), /Januar 2027|January 2027/);
+  const year = calendarPeriod("year", new Date(2027, 5, 30).getTime() / 1000);
+  assert.equal(periodRangeLabel("year", year.start, year.end), "2027");
 });
 
 test("interval labels and titles are local-time based", () => {

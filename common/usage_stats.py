@@ -19,7 +19,6 @@ from averaging per-request hit rates.
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -846,27 +845,38 @@ class UsageStatsStore:
         return totals
 
     def period_bounds(self, period: str, now: Optional[float] = None) -> tuple[float, float]:
-        """(start, end) epoch bounds for a named period, in local time."""
+        """(start, end) epoch bounds for a named period, in local time.
+
+        Calendar periods are half-open [start, next start): today is
+        00:00 to next midnight, week is Monday to next Monday, month
+        is the 1st to the 1st of the next month, year is Jan 1 to
+        Jan 1 of the next year. Bounds are computed from local wall
+        clock fields via ``time.localtime`` / ``time.mktime``, so DST
+        and leap years are handled by the C library and a day can be
+        23 or 25 hours long. (``datetime.astimezone()`` returns a
+        fixed-offset tzinfo whose ``replace`` would keep a stale
+        offset across a DST boundary.)
+        """
         now = now if now is not None else time.time()
-        local_now = datetime.fromtimestamp(now).astimezone()
+        lt = time.localtime(now)
+        year, month, day = lt.tm_year, lt.tm_mon, lt.tm_mday
+
+        def epoch(y: int, m: int, d: int) -> float:
+            return time.mktime((y, m, d, 0, 0, 0, 0, 0, -1))
+
         if period == "today":
-            start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-            return start.timestamp(), now
+            return epoch(year, month, day), epoch(year, month, day + 1)
         if period == "week":
-            start = (local_now - timedelta(days=local_now.weekday())).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
-            return start.timestamp(), now
+            monday = day - lt.tm_wday  # tm_wday: Monday=0 .. Sunday=6
+            return epoch(year, month, monday), epoch(year, month, monday + 7)
         if period == "month":
-            return local_now.replace(
-                day=1, hour=0, minute=0, second=0, microsecond=0
-            ).timestamp(), now
+            nxt = (year + 1, 1) if month == 12 else (year, month + 1)
+            return epoch(year, month, 1), epoch(nxt[0], nxt[1], 1)
         if period == "year":
-            return local_now.replace(
-                month=1, day=1, hour=0, minute=0, second=0, microsecond=0
-            ).timestamp(), now
+            return epoch(year, 1, 1), epoch(year + 1, 1, 1)
         if period == "lifetime":
-            return 0.0, now
+            first = self.first_record()
+            return (first if first is not None else 0.0), now
         return 0.0, now
 
     def _sum_session_records(
@@ -1048,13 +1058,13 @@ class UsageStatsStore:
         """Aggregated history points for charts.
 
         Granularity defaults to the period: hour for today, day for week and
-        month, week for year, day for lifetime/custom.
+        month, month for year, adaptive for lifetime, day for custom.
         """
         if period in ("since_server_start", "since_model_load"):
             # Exact per-request records for the current session, grouped
-            # by the requested granularity
-            if granularity is None:
-                granularity = "hour"
+            # by the requested granularity. Without an explicit request,
+            # use the same adaptive granularity as lifetime, measured
+            # from the session start (server start / model load).
             if not self._require():
                 return []
             kind = "server" if period == "since_server_start" else "model"
@@ -1067,6 +1077,8 @@ class UsageStatsStore:
                     if not row:
                         return []
                     row_session_id, row_started = row[0], row[1]
+                    if granularity is None:
+                        granularity = lifetime_granularity(row_started)
                     if model:
                         rows = self._conn.execute(
                             "SELECT finished_at, input_tokens, cached_vram, cached_ram, "
@@ -1097,6 +1109,8 @@ class UsageStatsStore:
                     if not row:
                         return []
                     row_session_id, row_started = row[0], row[1]
+                    if granularity is None:
+                        granularity = lifetime_granularity(row_started)
                     rows = self._conn.execute(
                         "SELECT finished_at, input_tokens, cached_vram, cached_ram, "
                         "cached_disk, uncached, output_tokens, recomputed_prefill, "
@@ -1178,9 +1192,12 @@ class UsageStatsStore:
         else:
             lo, hi = self.period_bounds(period)
         if granularity is None:
-            granularity = {"today": "hour", "week": "day", "month": "day", "year": "week"}.get(
-                period, "day"
-            )
+            if period == "lifetime":
+                granularity = lifetime_granularity(self.first_record())
+            else:
+                granularity = {"today": "hour", "week": "day", "month": "day", "year": "month"}.get(
+                    period, "day"
+                )
         if not self._require():
             return []
         with self._lock:
@@ -1381,13 +1398,34 @@ class UsageStatsStore:
             return first
 
 
+def lifetime_granularity(first: Optional[float], now: Optional[float] = None) -> str:
+    """Adaptive granularity for the lifetime view, from the recorded span.
+
+    Under 48 hours: hour; under 90 days: day; under 3 years: month;
+    otherwise year. Only the bucket width changes - grouping stays
+    calendar-aligned in ``_series_key`` and no data is dropped.
+    """
+    if first is None:
+        return "day"
+    span = (now if now is not None else time.time()) - first
+    if span < 48 * 3600:
+        return "hour"
+    if span < 90 * 86400:
+        return "day"
+    if span < 3 * 365.25 * 86400:
+        return "month"
+    return "year"
+
+
 def _series_key(epoch: int, granularity: str) -> int:
     # Local wall-clock fields via time.localtime, then time.mktime re-derives
     # the UTC offset for the target wall time (DST-safe; datetime.replace
     # would keep the source offset on fixed-offset local timezones)
     lt = time.localtime(epoch)
     if granularity == "hour":
-        fields = (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, 0, 0, 0, 0, -1)
+        # Keep the epoch's own DST flag: on the fall-back day the two
+        # occurrences of the repeated wall hour stay distinct buckets
+        fields = (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, 0, 0, 0, 0, lt.tm_isdst)
     elif granularity == "week":
         monday = lt.tm_mday - lt.tm_wday  # tm_wday: Monday=0 .. Sunday=6
         fields = (lt.tm_year, lt.tm_mon, monday, 0, 0, 0, 0, 0, -1)
@@ -1406,7 +1444,9 @@ def _series_end(key: int, granularity: str) -> int:
     """Exclusive end of the interval starting at a series key."""
     lt = time.localtime(key)
     if granularity == "hour":
-        fields = (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour + 1, 0, 0, 0, 0, -1)
+        # An hour is always 3600 elapsed seconds; wall-clock +1 would
+        # skip the repeated hour on the fall-back day
+        return key + 3600
     elif granularity == "week":
         fields = (lt.tm_year, lt.tm_mon, lt.tm_mday + 7, 0, 0, 0, 0, 0, -1)
     elif granularity == "month":

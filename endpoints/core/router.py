@@ -26,7 +26,7 @@ from common.health import HealthManager
 from common.optional_dependencies import package_version_info
 from common.status_display import job_text_enabled, status_display
 from common.metrics import MetricsManager
-from common.usage_stats import estimate_costs, usage_stats
+from common.usage_stats import estimate_costs, lifetime_granularity, usage_stats
 from endpoints.OAI.utils.chat_completion import format_messages_with_template
 from endpoints.core.types.auth import AuthPermissionResponse
 from endpoints.core.types.download import DownloadRequest, DownloadResponse
@@ -472,7 +472,7 @@ async def usage_statistics(
     return UsageStatsResponse(
         totals=UsageTotals(**totals),
         series=[UsageSeriesPoint(**point) for point in series],
-        granularity=granularity or _default_granularity(period),
+        granularity=granularity or _default_granularity(period, totals.get("period_start")),
         cost_settings={
             "power_watts": stats_cfg.power_watts,
             "electricity_price_per_kwh": stats_cfg.electricity_price_per_kwh,
@@ -493,8 +493,14 @@ async def usage_statistics(
     )
 
 
-def _default_granularity(period: str) -> str:
-    return {"today": "hour", "week": "day", "month": "day", "year": "week"}.get(period, "day")
+def _default_granularity(period: str, period_start: Optional[float] = None) -> str:
+    if period == "lifetime":
+        return lifetime_granularity(usage_stats.first_record())
+    if period in ("since_server_start", "since_model_load"):
+        # Same adaptive granularity as lifetime, measured from the
+        # session start (server start / latest model load)
+        return lifetime_granularity(period_start)
+    return {"today": "hour", "week": "day", "month": "day", "year": "month"}.get(period, "day")
 
 
 @router.get("/v1/status/jobs/{request_id}", dependencies=[Depends(check_admin_key)])

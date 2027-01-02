@@ -5,6 +5,7 @@ Run with the system Python that has Playwright installed:
 Exits 0 on success, 1 on the first failed assertion.
 """
 
+import json
 import os
 import sys
 
@@ -90,7 +91,9 @@ def main(base: str) -> int:
         # collapsed, shows the model count, and persists its state
         check(
             page.eval_on_selector("#usage-models-body", "el => el.hidden")
-            and page.eval_on_selector("#usage-models-toggle", "el => el.getAttribute('aria-expanded')")
+            and page.eval_on_selector(
+                "#usage-models-toggle", "el => el.getAttribute('aria-expanded')"
+            )
             == "false",
             "model breakdown collapsed by default",
         )
@@ -322,6 +325,99 @@ def main(base: str) -> int:
             "() => document.querySelector('#usage-today').textContent.includes('today:')"
         )
         check(True, "header still shows today's total regardless of period")
+        # Calendar navigation: today shows every hour of the local
+        # calendar day (23 on spring-forward, 25 on fall-back),
+        # prev/next move exactly one calendar day, Now returns
+        page.select_option("#usage-period", "today")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-chart')._usageRows?.length >= 23"
+            " && document.querySelector('#usage-chart')._usageRows.length <= 25"
+        )
+        today_label = page.inner_text("#usage-range-label")
+        # Strict: rows must be contiguous one-hour intervals spanning
+        # exactly local midnight to the next local midnight, with no
+        # missing or duplicated hour on DST transition days
+        today_span = page.eval_on_selector(
+            "#usage-chart",
+            """el => {
+              const rows = el._usageRows;
+              const d = new Date();
+              const start = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000;
+              const end = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime() / 1000;
+              return {
+                count: rows.length,
+                first: rows[0]?.start,
+                last: rows[rows.length - 1]?.end,
+                contiguous: rows.every((r, i) => r.end - r.start === 3600
+                  && (i === 0 || r.start === rows[i - 1].end)),
+                expected: (end - start) / 3600,
+                start, end,
+              };
+            }""",
+        )
+        check(
+            today_span["count"] == today_span["expected"]
+            and today_span["first"] == today_span["start"]
+            and today_span["last"] == today_span["end"]
+            and today_span["contiguous"],
+            f"today spans the full local day ({today_span['count']} hour positions): {today_label}",
+        )
+        page.click("#usage-prev")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-range-label').textContent !== "
+            + json.dumps(today_label)
+        )
+        prev_label = page.inner_text("#usage-range-label")
+        check(prev_label != today_label, f"prev moves to previous calendar day: {prev_label}")
+        page.click("#usage-next")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-range-label').textContent === "
+            + json.dumps(today_label)
+        )
+        check(True, "next returns to today's calendar day")
+        page.click("#usage-prev")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-range-label').textContent !== "
+            + json.dumps(today_label)
+        )
+        page.click("#usage-now")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-range-label').textContent === "
+            + json.dumps(today_label)
+        )
+        check(True, "Now returns to the current calendar day")
+        # Week always shows 7 day positions, month shows every day,
+        # year shows 12 month positions
+        page.select_option("#usage-period", "week")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-chart')._usageRows?.length === 7"
+        )
+        check(True, "week shows 7 day positions")
+        page.select_option("#usage-period", "month")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-chart')._usageRows?.length >= 28"
+            " && document.querySelector('#usage-chart')._usageRows.length <= 31"
+        )
+        check(True, "month shows every day of the month")
+        page.select_option("#usage-period", "year")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-chart')._usageRows?.length === 12"
+        )
+        check(True, "year shows 12 month positions")
+        # Lifetime: adaptive granularity from the recorded span (seeded
+        # data spans ~400 days, so month positions) and no navigation
+        page.select_option("#usage-period", "lifetime")
+        page.wait_for_function(
+            "() => document.querySelector('#usage-chart')._usageRows?.length >= 13"
+            " && document.querySelector('#usage-chart')._usageRows.length <= 15"
+        )
+        check(True, "lifetime shows month positions for ~400 days of history")
+        check(
+            page.eval_on_selector("#usage-prev", "el => el.disabled")
+            and page.eval_on_selector("#usage-next", "el => el.disabled")
+            and page.eval_on_selector("#usage-now", "el => el.disabled"),
+            "lifetime navigation is disabled",
+        )
         # Metric switch: generation speed must switch to single bars
         # with a T/s axis and no cache legend, and survive period changes
         page.select_option("#usage-period", "today")
@@ -374,16 +470,16 @@ def main(base: str) -> int:
                     page.eval_on_selector("#usage-metric", "el => el.value") == metric,
                     f"{period}/{metric}: metric stays selected",
                 )
-        # Year view must draw visible bars for its week intervals
+        # Year view must draw visible bars for its month intervals
         page.select_option("#usage-period", "year")
         page.select_option("#usage-metric", "tokens")
         page.wait_for_function(
-            "() => document.querySelector('#usage-chart')._usageRows?.some(r => r.point)"
+            "() => document.querySelector('#usage-chart')._usageRows?.length === 12"
+            " && document.querySelector('#usage-chart')._usageRows.some(r => r.point)"
         )
         check(
-            page.eval_on_selector("#usage-chart", "el => el._usageRows.filter(r => r.point).length")
-            >= 2,
-            "year view has multiple week bars with data",
+            page.eval_on_selector("#usage-chart", "el => el._usageRows.length") == 12,
+            "year view has twelve month positions",
         )
         # Regression: rows can exist while no bar is painted (the first
         # data interval was suppressed as "unrecorded"), so assert on

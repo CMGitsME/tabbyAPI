@@ -21,6 +21,7 @@ import {
   takeKeyFromLink,
 } from "./shared.js";
 import {
+  calendarPeriod,
   derivedMetrics,
   drillTarget,
   fmtAxis,
@@ -31,6 +32,9 @@ import {
   intervalLabel,
   intervalSequence,
   intervalTitle,
+  lifetimeGranularity,
+  periodRangeLabel,
+  shiftCalendarPeriod,
   niceTicks,
   thinStride,
 } from "./usage_chart.js";
@@ -1500,13 +1504,13 @@ function usageBaseView() {
   }
   // Ask for an explicit granularity so the client and the server always
   // agree, even on server versions that pick their own default
+  // since_* views leave granularity unset: the server picks the
+  // adaptive granularity from the session start, like lifetime
   const periodGranularity = {
     today: "hour",
     week: "day",
     month: "day",
-    year: "week",
-    since_server_start: "hour",
-    since_model_load: "hour",
+    year: "month",
   }[state.usagePeriod];
   return { kind: "period", period: state.usagePeriod, granularity: periodGranularity ?? null, metric, hidden: new Set(), back: [] };
 }
@@ -1730,12 +1734,17 @@ function renderUsageChart(data) {
   const view = state.usageView;
   if (!canvas || !view) return;
   syncUsageNav();
-  if (view.kind === "period" && view.period === "lifetime" && !view.granularity && data.first_record) {
-    // Dynamic lifetime resolution from the recorded span
-    view.granularity = granularityForSpan(Date.now() - data.first_record * 1000);
-    state.usageFetchedAt = 0;
-    fetchUsage(true);
-    return;
+  if (view.kind === "period" && !view.granularity
+      && (view.period === "lifetime" || view.period === "since_server_start" || view.period === "since_model_load")) {
+    // Dynamic resolution from the recorded span: first record for
+    // lifetime, session start (server start / model load) for since_*
+    const anchor = view.period === "lifetime" ? data.first_record : data.totals?.period_start;
+    if (anchor) {
+      view.granularity = lifetimeGranularity(Date.now() - anchor * 1000);
+      state.usageFetchedAt = 0;
+      fetchUsage(true);
+      return;
+    }
   }
   const granularity = view.granularity || data.granularity || "day";
   const metric = view.metric || "tokens";
@@ -1744,15 +1753,31 @@ function renderUsageChart(data) {
   const byStart = new Map((data.series || []).map((p) => [p.bucket_start, p]));
   const nowSec = Math.floor(Date.now() / 1000);
   let intervals;
+  let periodLabel = null;
   if (data.first_record === null || data.first_record === undefined) {
     // No records at all: show an empty state instead of inventing
     // intervals from the Unix epoch
     intervals = [];
   } else if (view.kind === "period") {
     const t = data.totals;
-    // Lifetime starts at epoch 0; never draw intervals before the first record
-    const from = Math.max(Math.floor(t.period_start), Math.floor(data.first_record));
-    intervals = intervalSequence(from, Math.floor(t.period_end), granularity);
+    if (view.period === "lifetime") {
+      // Never draw intervals before the first record
+      intervals = intervalSequence(
+        Math.max(Math.floor(t.period_start), Math.floor(data.first_record)),
+        Math.floor(t.period_end), granularity);
+    } else if (CALENDAR_PERIODS.has(view.period)) {
+      // Always the full calendar period, including future hours/days
+      // and days without data, as zero positions
+      const bounds = calendarPeriod(view.period, Math.floor(t.period_start));
+      intervals = intervalSequence(bounds.start, bounds.end, granularity);
+      periodLabel = periodRangeLabel(view.period, bounds.start, bounds.end);
+    } else {
+      intervals = intervalSequence(Math.floor(t.period_start), Math.floor(t.period_end), granularity);
+    }
+  } else if (view.calendar && CALENDAR_PERIODS.has(view.calendar)) {
+    // Shifted calendar periods keep their full-period label
+    intervals = intervalSequence(Math.floor(view.start / 1000), Math.floor(view.end / 1000), granularity);
+    periodLabel = periodRangeLabel(view.calendar, Math.floor(view.start / 1000), Math.floor(view.end / 1000));
   } else {
     intervals = intervalSequence(Math.floor(view.start / 1000), Math.floor(view.end / 1000), granularity);
   }
@@ -1793,9 +1818,10 @@ function renderUsageChart(data) {
   // Range label and breadcrumb
   const first = rows[0];
   const last = rows[rows.length - 1];
-  $("usage-range-label").textContent = first && last
-    ? `${intervalTitle(first.start, granularity)}${first.start !== last.start ? ` – ${intervalTitle(last.start, granularity)}` : ""}`
-    : (data.first_record === null || data.first_record === undefined ? "No data yet" : "");
+  $("usage-range-label").textContent = periodLabel
+    ?? (first && last
+      ? `${intervalTitle(first.start, granularity)}${first.start !== last.start ? ` – ${intervalTitle(last.start, granularity)}` : ""}`
+      : (data.first_record === null || data.first_record === undefined ? "No data yet" : ""));
   const crumb = $("usage-breadcrumb");
   if (view.back.length) {
     crumb.hidden = false;
@@ -2101,26 +2127,35 @@ function bindUsageControls() {
   canvas.addEventListener("click", usageCanvasClick);
 }
 
+const CALENDAR_PERIODS = new Set(["today", "week", "month", "year"]);
+
 function usageShift(direction) {
   const view = state.usageView;
   // Lifetime always spans first record to now; shifting would invent
   // ranges before the first record or far in the future
   if (view.kind === "period" && view.period === "lifetime") return;
-  if (view.kind === "period" && state.usage?.totals) {
-    // Previous/next instance of the same period (previous day, week, …)
-    const start = state.usage.totals.period_start * 1000;
-    const end = state.usage.totals.period_end * 1000;
-    const span = end - start;
+  // Calendar periods shift by exactly one whole period, recomputed
+  // from the current period start in local time, so DST and month /
+  // year boundaries are handled by the calendar, not by fixed spans
+  if (view.kind === "period" && CALENDAR_PERIODS.has(view.period)) {
+    const anchor = state.usage?.totals ? state.usage.totals.period_start : Math.floor(Date.now() / 1000);
+    const shifted = shiftCalendarPeriod(view.period, anchor, direction);
     state.usageView = {
       kind: "custom",
-      start: start + direction * span,
-      end: end + direction * span,
-      granularity: state.usage.granularity || view.granularity || "day",
+      calendar: view.period,
+      start: shifted.start * 1000,
+      end: shifted.end * 1000,
+      granularity: view.granularity || state.usage?.granularity || "day",
       metric: view.metric,
       hidden: view.hidden,
       back: view.back,
     };
-  } else {
+  } else if (view.kind === "custom" && view.calendar && CALENDAR_PERIODS.has(view.calendar)) {
+    // Shift a calendar period by exactly one whole period, so DST
+    // and month/year boundaries stay correct
+    const shifted = shiftCalendarPeriod(view.calendar, Math.floor(view.start / 1000), direction);
+    state.usageView = { ...view, start: shifted.start * 1000, end: shifted.end * 1000 };
+  } else if (view.kind === "custom") {
     const span = view.end - view.start;
     state.usageView = { ...view, start: view.start + direction * span, end: view.end + direction * span };
   }

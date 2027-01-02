@@ -75,7 +75,12 @@ def main() -> None:
     # A second model so the breakdown header count and the model
     # filter can be exercised; only present in the current session
     store.record_model_load("test-model-2")
-    store.record_request("test-model-2", "completed", 500, 200, 100, 0, 25, 0.2, 0.4, when=now)
+    # Fresh timestamp after the load, so the request belongs to the
+    # new model session (a stale `now` would predate the load and be
+    # correctly excluded from the since_model_load view)
+    store.record_request(
+        "test-model-2", "completed", 500, 200, 100, 0, 25, 0.2, 0.4, when=time.time()
+    )
     us.usage_stats = store
     core_router.usage_stats = store
     if os.environ.get("USAGE_TEST_NO_COSTS"):

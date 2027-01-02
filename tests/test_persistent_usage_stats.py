@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from common.config_models import StatisticsConfig
-from common.usage_stats import UsageStatsStore, _hour_bucket, estimate_costs
+from common.usage_stats import UsageStatsStore, _hour_bucket, estimate_costs, lifetime_granularity
 
 
 def make_store(tmp, enabled=True, flush_interval_seconds=0.0, flush_max_records=1000):
@@ -102,6 +102,207 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.query("lifetime")["requests"], 2)
         custom = self.store.query("custom", start=now - 7200, end=now + 60)
         self.assertEqual(custom["requests"], 1)
+
+    def test_calendar_period_bounds(self):
+        # Fixed local timestamps: 2027-01-02 (Saturday), 2026-12-29
+        # (Tuesday, ISO week 53), 2028-02-15 (leap year)
+        def local_ts(year, month, day, hour=0):
+            return time.mktime((year, month, day, hour, 0, 0, 0, 0, -1))
+
+        def local_date(epoch):
+            lt = time.localtime(epoch)
+            return (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour)
+
+        lo, hi = self.store.period_bounds("today", local_ts(2027, 1, 2, 15))
+        self.assertEqual(local_date(lo), (2027, 1, 2, 0))
+        self.assertEqual(local_date(hi), (2027, 1, 3, 0))
+        lo, hi = self.store.period_bounds("week", local_ts(2026, 12, 29, 12))
+        self.assertEqual(local_date(lo), (2026, 12, 28, 0))
+        self.assertEqual(local_date(hi), (2027, 1, 4, 0))
+        lo, hi = self.store.period_bounds("month", local_ts(2028, 2, 15, 9))
+        self.assertEqual(local_date(lo), (2028, 2, 1, 0))
+        self.assertEqual(local_date(hi), (2028, 3, 1, 0))
+        lo, hi = self.store.period_bounds("month", local_ts(2027, 12, 31, 23))
+        self.assertEqual(local_date(lo), (2027, 12, 1, 0))
+        self.assertEqual(local_date(hi), (2028, 1, 1, 0))
+        lo, hi = self.store.period_bounds("year", local_ts(2027, 6, 30, 23))
+        self.assertEqual(local_date(lo), (2027, 1, 1, 0))
+        self.assertEqual(local_date(hi), (2028, 1, 1, 0))
+
+        # The same bounds must come back from the local wall clock,
+        # not from a fixed 86400-second step (DST-safe)
+        lo, hi = self.store.period_bounds("today", local_ts(2027, 1, 2, 15))
+        self.assertEqual(local_date(hi), (2027, 1, 3, 0))
+
+    def test_calendar_period_dst_day_spans(self):
+        # In a DST-observing zone the spring day is 23 hours and the
+        # fall day 25 hours; bounds must stay on local midnights
+        def local_ts(year, month, day, hour=12):
+            return time.mktime((year, month, day, hour, 0, 0, 0, 0, -1))
+
+        def local_date(epoch):
+            lt = time.localtime(epoch)
+            return (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour)
+
+        lo, hi = self.store.period_bounds("today", local_ts(2027, 3, 28))
+        self.assertEqual(local_date(lo), (2027, 3, 28, 0))
+        self.assertEqual(local_date(hi), (2027, 3, 29, 0))
+        lo, hi = self.store.period_bounds("today", local_ts(2027, 10, 31))
+        self.assertEqual(local_date(lo), (2027, 10, 31, 0))
+        self.assertEqual(local_date(hi), (2027, 11, 1, 0))
+        # When the local zone changes offset across the day, the span
+        # must be 23 or 25 hours, never a fixed 24
+        for day_ts, expected in (
+            (local_ts(2027, 3, 28), 23 * 3600),
+            (local_ts(2027, 10, 31), 25 * 3600),
+        ):
+            lo, hi = self.store.period_bounds("today", day_ts)
+            if time.localtime(lo).tm_gmtoff != time.localtime(hi).tm_gmtoff:
+                self.assertEqual(hi - lo, expected)
+
+    def test_series_hour_splits_dst_double_hour(self):
+        # Both occurrences of the repeated fall-back hour are separate
+        # hour buckets; neither request nor token is lost or doubled
+        first = time.mktime((2027, 10, 31, 2, 30, 0, 0, 0, 1))  # 02:30 CEST
+        second = time.mktime((2027, 10, 31, 2, 30, 0, 0, 0, 0))  # 02:30 CET
+        if time.localtime(first).tm_isdst == time.localtime(second).tm_isdst:
+            self.skipTest("local zone has no fall-back transition on 2027-10-31")
+        day_start = time.mktime((2027, 10, 31, 0, 0, 0, 0, 0, -1))
+        day_end = time.mktime((2027, 11, 1, 0, 0, 0, 0, 0, -1))
+        self.record(when=first)
+        self.record(when=second, input_tokens=2000)
+        points = self.store.series("custom", start=day_start, end=day_end, granularity="hour")
+        self.assertEqual(len(points), 2)
+        self.assertEqual(sum(p["input_tokens"] for p in points), 3000)
+        self.assertEqual(sum(p["requests"] for p in points), 2)
+        self.assertEqual(len({p["bucket_start"] for p in points}), 2)
+        for point in points:
+            self.assertEqual(time.localtime(point["bucket_start"]).tm_hour, 2)
+
+    def test_series_hour_skips_nonexistent_hour(self):
+        # On the spring-forward day the 02:00 hour does not exist;
+        # records around it land in 01:00 and 03:00, never in 02:00
+        before = time.mktime((2027, 3, 28, 1, 30, 0, 0, 0, -1))
+        after = time.mktime((2027, 3, 28, 3, 30, 0, 0, 0, -1))
+        if time.localtime(before).tm_isdst == time.localtime(after).tm_isdst:
+            self.skipTest("local zone has no spring-forward transition on 2027-03-28")
+        day_start = time.mktime((2027, 3, 28, 0, 0, 0, 0, 0, -1))
+        day_end = time.mktime((2027, 3, 29, 0, 0, 0, 0, 0, -1))
+        self.record(when=before)
+        self.record(when=after, input_tokens=2000)
+        points = self.store.series("custom", start=day_start, end=day_end, granularity="hour")
+        self.assertEqual(len(points), 2)
+        self.assertEqual({time.localtime(p["bucket_start"]).tm_hour for p in points}, {1, 3})
+        self.assertEqual(sum(p["input_tokens"] for p in points), 3000)
+
+    def test_calendar_period_queries_use_full_period(self):
+        # A record at 08:00 must count in today's full-day query even
+        # though the current time is later; a record at 23:59 of the
+        # previous day must not leak into today
+        now = time.time()
+        local_now = time.localtime(now)
+        today_start = time.mktime(
+            (local_now.tm_year, local_now.tm_mon, local_now.tm_mday, 0, 0, 0, 0, 0, -1)
+        )
+        self.record(when=today_start + 8 * 3600)
+        self.record(when=today_start - 60)
+        self.assertEqual(self.store.query("today")["requests"], 1)
+        # Series for today covers the full local day, from local
+        # midnight to the next local midnight (23 or 25 hours on DST
+        # transition days, empty hours filled by the frontend)
+        lo, hi = self.store.period_bounds("today", now)
+        self.assertEqual(
+            time.localtime(lo)[:3], (local_now.tm_year, local_now.tm_mon, local_now.tm_mday)
+        )
+        self.assertEqual(time.localtime(lo).tm_hour, 0)
+        self.assertEqual(time.localtime(hi).tm_hour, 0)
+        self.assertNotEqual(
+            time.localtime(hi)[:3], (local_now.tm_year, local_now.tm_mon, local_now.tm_mday)
+        )
+
+    def test_year_series_uses_months_not_weeks(self):
+        now = time.time()
+        self.record(when=now)
+        points = self.store.series("year")
+        # Only months with data return points; the frontend fills the
+        # remaining months with zero positions
+        self.assertEqual(len(points), 1)
+        self.assertEqual(sum(p["input_tokens"] for p in points), 1000)
+        self.assertEqual(
+            self.store.period_bounds("year", now)[0],
+            time.mktime((time.localtime(now).tm_year, 1, 1, 0, 0, 0, 0, 0, -1)),
+        )
+
+    def test_lifetime_bounds_start_at_first_record(self):
+        now = time.time()
+        self.record(when=now - 7200)
+        self.record(when=now - 60)
+        lo, hi = self.store.period_bounds("lifetime", now)
+        self.assertEqual(lo, _hour_bucket(now - 7200))
+        self.assertEqual(hi, now)
+
+    def test_lifetime_granularity_thresholds(self):
+        now = time.time()
+        self.assertEqual(lifetime_granularity(None, now), "day")
+        self.assertEqual(lifetime_granularity(now - 47.9 * 3600, now), "hour")
+        self.assertEqual(lifetime_granularity(now - 48 * 3600, now), "day")
+        self.assertEqual(lifetime_granularity(now - 89.9 * 86400, now), "day")
+        self.assertEqual(lifetime_granularity(now - 90 * 86400, now), "month")
+        self.assertEqual(lifetime_granularity(now - (3 * 365.25 * 86400 - 1), now), "month")
+        self.assertEqual(lifetime_granularity(now - 3 * 365.25 * 86400, now), "year")
+        self.assertEqual(lifetime_granularity(now - 10 * 365.25 * 86400, now), "year")
+
+    def test_lifetime_series_adapts_granularity(self):
+        # Records 100 hours ago: hour buckets, aligned to the hour
+        now = time.time()
+        self.record(when=now - 100 * 3600)
+        self.record(when=now - 3600)
+        points = self.store.series("lifetime")
+        self.assertEqual(len(points), 2)
+        for point in points:
+            lt = time.localtime(point["bucket_start"])
+            self.assertEqual((lt.tm_min, lt.tm_sec), (0, 0))
+        self.assertEqual(sum(p["input_tokens"] for p in points), 2000)
+
+    def test_lifetime_series_adapts_to_days_and_months(self):
+        now = time.time()
+
+        def fresh_series(age_seconds):
+            tmp = tempfile.TemporaryDirectory()
+            store = make_store(tmp.name)
+            try:
+                store.record_request(
+                    "m1",
+                    "completed",
+                    1000,
+                    600,
+                    200,
+                    0,
+                    50,
+                    0.5,
+                    1.0,
+                    when=now - age_seconds,
+                )
+                return store.series("lifetime")
+            finally:
+                store.close()
+                tmp.cleanup()
+
+        # 10 days of history: day buckets
+        points = fresh_series(10 * 86400)
+        self.assertEqual(len(points), 1)
+        lt = time.localtime(points[0]["bucket_start"])
+        self.assertEqual((lt.tm_hour, lt.tm_min), (0, 0))
+        # 100 days of history: month buckets (1st of a month)
+        points = fresh_series(100 * 86400)
+        self.assertEqual(len(points), 1)
+        self.assertEqual(time.localtime(points[0]["bucket_start"]).tm_mday, 1)
+        # 4 years of history: year buckets (Jan 1), no data loss
+        points = fresh_series(4 * 365.25 * 86400)
+        self.assertEqual(len(points), 1)
+        lt = time.localtime(points[0]["bucket_start"])
+        self.assertEqual((lt.tm_mon, lt.tm_mday), (1, 1))
+        self.assertEqual(points[0]["input_tokens"], 1000)
 
     def test_custom_range_end_on_hour_boundary_excludes_next_bucket(self):
         # Regression: the upper bound used to be _hour_bucket(end) + 3600,
@@ -223,6 +424,39 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.query("since_server_start")["requests"], 1)
         # Lifetime history is preserved across restarts
         self.assertEqual(self.store.query("lifetime")["requests"], 2)
+
+    def test_since_series_uses_adaptive_granularity_from_session_start(self):
+        now = time.time()
+        # Server session started 100 days ago -> month buckets
+        self.store.start_server()
+        self.store._conn.execute("UPDATE server_sessions SET started_at = ?", (now - 100 * 86400,))
+        self.store._conn.commit()
+        self.store.record_model_load("m1")
+        self.record(model="m1", when=now - 50 * 86400)
+        self.record(model="m1", when=now - 3600)
+        points = self.store.series("since_server_start")
+        self.assertEqual(len(points), 2)
+        for point in points:
+            self.assertEqual(time.localtime(point["bucket_start"]).tm_mday, 1)
+        self.assertEqual(sum(p["input_tokens"] for p in points), 2000)
+        # Model session started 10 days ago -> day buckets; the
+        # request from 50 days ago predates the load and is excluded
+        self.store._conn.execute(
+            "UPDATE model_sessions SET started_at = ? WHERE model = 'm1'",
+            (now - 10 * 86400,),
+        )
+        self.store._conn.commit()
+        self.record(model="m1", when=now - 5 * 86400)
+        points = self.store.series("since_model_load")
+        self.assertEqual(len(points), 2)
+        for point in points:
+            self.assertEqual(time.localtime(point["bucket_start"]).tm_hour, 0)
+        # A fresh model load -> hour buckets
+        self.store.record_model_load("m1")
+        self.record(model="m1")
+        points = self.store.series("since_model_load")
+        self.assertEqual(len(points), 1)
+        self.assertEqual(time.localtime(points[0]["bucket_start"]).tm_min, 0)
 
     def test_models_in_period_filters_tokens_and_clips_sessions(self):
         now = time.time()
